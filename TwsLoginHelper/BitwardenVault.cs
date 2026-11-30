@@ -123,6 +123,23 @@ public sealed class BitwardenVault : IDisposable
 
             this.reader = new BinaryReader(this.pipe, Encoding.UTF8, leaveOpen: true);
             this.writer = new BinaryWriter(this.pipe, Encoding.UTF8, leaveOpen: true);
+
+            Announce();
+        }
+
+        /// <summary>
+        /// Newer desktop apps (after 2026.3.x) require the first frame on the pipe to be a
+        /// client announcement, otherwise the connection is dropped. "unknown" is routed
+        /// the same as a browser extension, which is what the biometric commands expect.
+        /// </summary>
+        private void Announce()
+        {
+            var announcement = new JsonObject
+            {
+                ["clientType"] = "unknown"
+            };
+
+            WriteFrame(announcement.ToJsonString());
         }
 
         public void Handshake()
@@ -267,7 +284,11 @@ public sealed class BitwardenVault : IDisposable
                 ["appId"] = this.appId,
                 ["message"] = msg
             };
-            var json = envelope.ToJsonString();
+            WriteFrame(envelope.ToJsonString());
+        }
+
+        private void WriteFrame(string json)
+        {
             var jsonBytes = Encoding.UTF8.GetBytes(json);
 
             this.writer.Write((uint)jsonBytes.Length);
@@ -275,7 +296,7 @@ public sealed class BitwardenVault : IDisposable
             this.writer.Flush();
             this.pipe.Flush();
 
-            //Console.WriteLine($"send {jsonBytes.Length}: {envelope.ToJsonString()}");
+            //Console.WriteLine($"send {jsonBytes.Length}: {json}");
             Console.WriteLine($"Bitwarden: sent {jsonBytes.Length} bytes");
         }
 

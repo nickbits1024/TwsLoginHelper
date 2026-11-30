@@ -65,11 +65,11 @@ internal class Program
 #else
     public static async Task Main(string[] args)
     {
-        var vault = new BitwardenVault();
+        using var vault = new BitwardenVault();
 
         vault.Unlock();
 
-        var login = vault.GetItem(args[0]);
+        var login = vault.GetItem(args[1]);
 
         var username = vault.GetLoginProperty(login, "username");
         var password = vault.GetLoginProperty(login, "password");

@@ -26,6 +26,10 @@ public sealed class FakeConsoleWindow
 
     private const int TIMER_SCROLL = 1;
 
+    private const int AppIconResourceId = 32512;
+
+    private IntPtr iconLarge;
+    private IntPtr iconSmall;
     private string name;
     private WNDPROC wndProc;
 
@@ -72,6 +76,10 @@ public sealed class FakeConsoleWindow
         wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(this.wndProc);
         wc.hInstance = GetModuleHandle(null);
         wc.hCursor = LoadCursor(IntPtr.Zero, (IntPtr)32512); // IDC_ARROW
+        this.iconLarge = LoadAppIcon(small: false);
+        this.iconSmall = LoadAppIcon(small: true);
+        wc.hIcon = this.iconLarge;
+        wc.hIconSm = this.iconSmall;
         wc.hbrBackground = (IntPtr)(1 + 1); // COLOR_WINDOW
         wc.lpszClassName = className;
 
@@ -241,10 +249,24 @@ public sealed class FakeConsoleWindow
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
         data.uCallbackMessage = WM_TRAYICON;
-        data.hIcon = LoadIcon(IntPtr.Zero, (IntPtr)0x7F00); // IDI_APPLICATION
+        data.hIcon = this.iconSmall;
         data.szTip = this.name;
 
         Shell_NotifyIcon(0x0, ref data); // NIM_ADD
+    }
+
+    /// <summary>
+    /// Loads app.ico (embedded via ApplicationIcon as icon group 32512 in the exe) at the
+    /// system's large or small icon size, falling back to the stock application icon.
+    /// </summary>
+    private static IntPtr LoadAppIcon(bool small)
+    {
+        int cx = GetSystemMetrics(small ? 49 : 11); // SM_CXSMICON : SM_CXICON
+        int cy = GetSystemMetrics(small ? 50 : 12); // SM_CYSMICON : SM_CYICON
+
+        IntPtr icon = LoadImage(GetModuleHandle(null), (IntPtr)AppIconResourceId, 1 /* IMAGE_ICON */, cx, cy, 0x8000 /* LR_SHARED */);
+
+        return icon != IntPtr.Zero ? icon : LoadIcon(IntPtr.Zero, (IntPtr)0x7F00); // IDI_APPLICATION
     }
 
     private void ToggleWindowVisibility()
@@ -301,6 +323,12 @@ public sealed class FakeConsoleWindow
 
     [DllImport("user32.dll")]
     private static extern IntPtr LoadIcon(IntPtr hInstance, IntPtr lpIconName);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadImage(IntPtr hInst, IntPtr name, uint type, int cx, int cy, uint fuLoad);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll")]
     private static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
