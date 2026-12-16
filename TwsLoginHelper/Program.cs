@@ -13,8 +13,6 @@ internal class Program
     {
         JavaAccessBridge.Initialize();
 
-        Program.console = new FakeConsoleWindow("TWS Login Helper");
-
         var vaultIdOption = new Option<Guid>("--vault-id") { Description = "Bitwarden Vault ID", Required = true };
 
         var loginCommand = new Command("--login", "Perform login immediately and exit")
@@ -51,6 +49,9 @@ internal class Program
         });
         rootCommand.SetAction((result) =>
         {
+            // Only the long-running instance gets the console window; --login is transient.
+            Program.console = new FakeConsoleWindow("TWS Login Helper");
+
             var vaultId = result.GetRequiredValue(vaultIdOption);
 
             var twsHelper = new TwsLoginHelper(new LoginProvider(vaultId));

@@ -311,6 +311,8 @@ static bool DoLogin(ILoginProvider^ loginProvider, LoginDetails^& lastLoginDetai
         Sleep(1000);
     }
 
+    Console::WriteLine("Found TWS Window: {0:X}", (IntPtr)twsLoginWindow);
+
     if (twsLoginWindow != NULL)
     {
         DoLogin(twsLoginWindow, "TWS Login", SubmitLogin, loginProvider, lastLoginDetails);
