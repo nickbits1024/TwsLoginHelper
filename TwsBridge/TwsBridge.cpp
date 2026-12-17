@@ -331,6 +331,16 @@ public ref class TwsLoginHelper
 private:
     ILoginProvider^ loginProvider;
 
+    static void OnChildOutput(Object^ sender, DataReceivedEventArgs^ e)
+    {
+        if (e->Data != nullptr) Console::WriteLine(e->Data);
+    }
+
+    static void OnChildError(Object^ sender, DataReceivedEventArgs^ e)
+    {
+        if (e->Data != nullptr) Console::Error->WriteLine(e->Data);
+    }
+
 public:
     TwsLoginHelper(ILoginProvider^ loginProvider)
     {
@@ -381,16 +391,37 @@ public:
 
                 String^ hostPath = Path::ChangeExtension(Assembly::GetEntryAssembly()->Location, ".exe");
 
-                Process^ proc = Process::Start(hostPath, "--login --vault-id " + this->loginProvider->VaultItemId);
+                // The login child is a GUI-subsystem process with no window of its own, so capture its
+                // stdout/stderr and forward each line to our console window.
+                ProcessStartInfo^ startInfo = gcnew ProcessStartInfo(hostPath, "--login --vault-id " + this->loginProvider->VaultItemId);
+                startInfo->UseShellExecute = false;
+                startInfo->CreateNoWindow = true;
+                startInfo->RedirectStandardOutput = true;
+                startInfo->RedirectStandardError = true;
+                startInfo->StandardOutputEncoding = Text::Encoding::UTF8;
+                startInfo->StandardErrorEncoding = Text::Encoding::UTF8;
 
+                Process^ proc = gcnew Process();
+                proc->StartInfo = startInfo;
+                proc->OutputDataReceived += gcnew DataReceivedEventHandler(&TwsLoginHelper::OnChildOutput);
+                proc->ErrorDataReceived += gcnew DataReceivedEventHandler(&TwsLoginHelper::OnChildError);
+
+                proc->Start();
+                proc->BeginOutputReadLine();
+                proc->BeginErrorReadLine();
+
+                // The parameterless overload also waits for the redirected streams to drain.
                 proc->WaitForExit();
+
+                Console::WriteLine("Login process exited with code {0}", proc->ExitCode);
+                delete proc;
             }
 
             Console::WriteLine("Waiting for TWS to exit...");
 
             while (Process::GetProcessesByName("tws")->Length > 0)
             {
-                Sleep(1000);
+                Sleep(5000);
             }
         }
     }

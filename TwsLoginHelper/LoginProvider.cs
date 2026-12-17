@@ -33,6 +33,7 @@ internal class LoginProvider : ILoginProvider
         catch (Exception ex)
         {
             Console.WriteLine($"Bitwarden error: {ex}");
+            Thread.Sleep(5000);
             return null;
         }
     }
