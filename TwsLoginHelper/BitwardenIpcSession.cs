@@ -28,8 +28,9 @@ internal sealed class BitwardenIpcSession : IDisposable
 
     private static readonly TimeSpan ResponseTimeout = TimeSpan.FromSeconds(5);
 
-    // Allows for the user to respond to the Windows Hello prompt.
-    private static readonly TimeSpan InteractionTimeout = TimeSpan.FromSeconds(60);
+    // The Windows Hello prompt stays open until the user answers it, so wait as long as it does.
+    // Giving up early leaves a stale prompt behind, and every retry opens another one.
+    private static readonly TimeSpan InteractionTimeout = Timeout.InfiniteTimeSpan;
 
     private NamedPipeClientStream pipe;
     private NoiseSession noise;
