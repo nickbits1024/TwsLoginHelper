@@ -9,15 +9,22 @@ internal class Program
 #if true
     static FakeConsoleWindow console;
 
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+        if (ProcessHardening.RelaunchWithoutDiagnostics(args, out var exitCode)) return exitCode;
+
+        ProcessHardening.Apply();
         JavaAccessBridge.Initialize();
 
         var vaultIdOption = new Option<Guid>("--vault-id") { Description = "Bitwarden Vault ID", Required = true };
 
+        // Passed by the tray process, which then supplies the login instead of Bitwarden.
+        var channelOption = new Option<string[]>("--channel") { Arity = new ArgumentArity(2, 2), AllowMultipleArgumentsPerToken = true, Hidden = true };
+
         var loginCommand = new Command("--login", "Perform login immediately and exit")
         {
-            vaultIdOption
+            vaultIdOption,
+            channelOption
         };
         loginCommand.Validators.Add((result) =>
         {
@@ -28,11 +35,17 @@ internal class Program
         });
         loginCommand.SetAction((result) =>
         {
-            var vaultId = result.GetRequiredValue(vaultIdOption);
-
-            var twsHelper = new TwsLoginHelper(new LoginProvider(vaultId));
-
-            twsHelper.Login();
+            if (result.GetValue(channelOption) is [var inputHandle, var outputHandle])
+            {
+                using var client = new LoginChannel.Client(inputHandle, outputHandle);
+                new TwsLoginHelper(client).Login();
+            }
+            else
+            {
+                // Nothing can unlock this session, so it always asks Bitwarden.
+                using var session = CreateSession(result.GetRequiredValue(vaultIdOption), IntPtr.Zero);
+                new TwsLoginHelper(session).Login();
+            }
         });
 
         var rootCommand = new RootCommand("TWS Login Helper")
@@ -54,15 +67,24 @@ internal class Program
 
             var vaultId = result.GetRequiredValue(vaultIdOption);
 
-            var twsHelper = new TwsLoginHelper(new LoginProvider(vaultId));
+            var session = CreateSession(vaultId, Program.console.Handle);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => session.Dispose();
+            Program.console.Session = session;
 
-            twsHelper.Run();
+            new LoginHost(session, vaultId).Run();
         });
 
         var result = rootCommand.Parse(args);
 
-        result.Invoke();
+        return result.Invoke();
     }
+
+    private static VaultSession CreateSession(Guid vaultId, IntPtr window) => new(
+        new LoginProvider(vaultId).ReadLogin,
+        message => WindowsHello.Verify(window, message),
+        UnlockOptions.Load(),
+        options => options.Save(),
+        TimeProvider.System);
 #else
     public static async Task Main(string[] args)
     {
@@ -72,9 +94,10 @@ internal class Program
 
         var login = vault.GetItem(args[1]);
 
-        var username = vault.GetLoginProperty(login, "username");
-        var password = vault.GetLoginProperty(login, "password");
-        var totp = vault.GenerateTotp(login);
+        using var username = vault.GetLoginProperty(login, "username");
+        using var password = vault.GetLoginProperty(login, "password");
+        using var totpSecret = vault.GetLoginProperty(login, "totp");
+        var totp = Totp.Generate(totpSecret.Span, DateTimeOffset.UtcNow);
     }
 #endif
 }

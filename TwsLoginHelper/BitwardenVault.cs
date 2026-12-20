@@ -2,13 +2,14 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TwsLoginHelperHost;
 
-public sealed class BitwardenVault : IDisposable
+internal sealed class BitwardenVault : IDisposable
 {
     private const int ConnectTimeoutMs = 3_000;
 
     private DataJson dataJson;
-    private byte[] userKey;
+    private SecretBytes userKey;
 
     public BitwardenVault()
     {
@@ -17,16 +18,21 @@ public sealed class BitwardenVault : IDisposable
 
     public JsonElement GetItem(string itemId) => this.dataJson.GetItem(itemId);
 
-    public string GetLoginProperty(JsonElement item, string name)
+    /// <summary>Decrypts a property of the item's login. The caller disposes the result.</summary>
+    public SecretBytes GetLoginProperty(JsonElement item, string name)
     {
-        if (item.TryGetProperty("key", out var keyElement) == true &&
-            item.TryGetProperty("login", out var loginElement) == true)
+        if (this.userKey == null) throw new InvalidOperationException("The vault is locked.");
+
+        if (item.ValueKind != JsonValueKind.Object ||
+            !item.TryGetProperty("key", out var keyElement) || keyElement.ValueKind != JsonValueKind.String ||
+            !item.TryGetProperty("login", out var loginElement) || loginElement.ValueKind != JsonValueKind.Object ||
+            !loginElement.TryGetProperty(name, out var propertyElement) || propertyElement.ValueKind != JsonValueKind.String)
         {
-            var keyBytes = BitwardenEncryption.DecryptBytes(keyElement.ToString(), this.userKey);
-            return GetItemProperty(loginElement, name, encrypted: true, keyBytes);
+            throw new BitwardenException($"The vault item was not found, or it has no {name}.");
         }
 
-        return null;
+        using var itemKey = BitwardenEncryption.Decrypt(keyElement.GetString(), this.userKey.Span);
+        return BitwardenEncryption.Decrypt(propertyElement.GetString(), itemKey.Span);
     }
 
     private string PipeName
@@ -51,36 +57,9 @@ public sealed class BitwardenVault : IDisposable
         this.userKey = session.BiometricUnlock(this.dataJson.GetActiveUserId()) ?? throw new BitwardenException("Login failed", new AuthenticationException());
     }
 
-    public string GetItemProperty(JsonElement item, string name, bool encrypted = true, byte[] itemKeyBytes = null)
-    {
-        if (item.TryGetProperty(name, out var propElement) == true)
-        {
-            if (encrypted && itemKeyBytes is not null)
-            {
-                //var itemKeyString = item.Value.GetProperty("key").GetString();
-                //var itemKey = VaultCrypto.DecryptBytes(itemKeyString, this.userKey);
-                var itemString = propElement.GetString();
-                var itemValue = BitwardenEncryption.Decrypt(itemString, itemKeyBytes);
-                return itemValue;
-            }
-        }
-        return null;
-    }
-
-    public string GenerateTotp(JsonElement item)
-    {
-        var totpSecret = GetLoginProperty(item, "totp");
-        if (totpSecret == null) return null;
-        var totp = BitwardenEncryption.GenerateTotp(totpSecret);
-
-        return totp;
-    }
-
-    public static string GenerateTotp(string totpSecret) => BitwardenEncryption.GenerateTotp(totpSecret);
-
     private static class BitwardenEncryption
     {
-        public static byte[] DecryptBytes(string encryptedString, byte[] key)
+        public static SecretBytes Decrypt(string encryptedString, ReadOnlySpan<byte> key)
         {
             // Split "2.iv|data|mac"
             var dot = encryptedString.IndexOf('.');
@@ -95,103 +74,30 @@ public sealed class BitwardenVault : IDisposable
             byte[] cipher = Convert.FromBase64String(parts[1]);
             byte[] mac = Convert.FromBase64String(parts[2]);
 
-            byte[] aesKey = key[..32];
-            byte[] hmacKey = key[32..64];
-
             // Verify MAC
-            using (var hmac = new HMACSHA256(hmacKey))
+            using (var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key[32..64]))
             {
-                byte[] macInput = new byte[iv.Length + cipher.Length];
+                hmac.AppendData(iv);
+                hmac.AppendData(cipher);
 
-                Buffer.BlockCopy(iv, 0, macInput, 0, iv.Length);
-                Buffer.BlockCopy(cipher, 0, macInput, iv.Length, cipher.Length);
-
-                byte[] computed = hmac.ComputeHash(macInput);
-
-                if (!CryptographicOperations.FixedTimeEquals(computed, mac))
+                if (!CryptographicOperations.FixedTimeEquals(hmac.GetHashAndReset(), mac))
                     throw new CryptographicException("MAC verification failed");
             }
 
             using var aes = Aes.Create();
+            aes.SetKey(key[..32]);
 
-            aes.Key = aesKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-
-            byte[] decryptedBytes = decryptor.TransformFinalBlock(cipher, 0, cipher.Length);
-
-            return decryptedBytes;
-        }
-
-        public static string Decrypt(string encryptedString, byte[] key)
-        {
-            return Encoding.UTF8.GetString(DecryptBytes(encryptedString, key));
-        }
-
-        private static byte[] Base32Decode(string input)
-        {
-            const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-
-            input = input
-                .Trim()
-                .Replace("=", "")
-                .Replace(" ", "")
-                .ToUpperInvariant();
-
-            List<byte> output = new();
-
-            int buffer = 0;
-            int bitsLeft = 0;
-
-            foreach (char c in input)
+            var plaintext = new SecretBytes(cipher.Length);
+            try
             {
-                int value = alphabet.IndexOf(c);
-
-                if (value < 0)
-                    throw new FormatException($"Invalid Base32 character: {c}");
-
-                buffer = (buffer << 5) | value;
-                bitsLeft += 5;
-
-                while (bitsLeft >= 8)
-                {
-                    bitsLeft -= 8;
-                    output.Add((byte)((buffer >> bitsLeft) & 0xFF));
-                }
+                plaintext.Truncate(aes.DecryptCbc(cipher, iv, plaintext.Span, PaddingMode.PKCS7));
+                return plaintext;
             }
-
-            return output.ToArray();
-        }
-
-        public static string GenerateTotp(string secret, int digits = 6) => GenerateTotp(Base32Decode(secret), digits);
-
-        public static string GenerateTotp(byte[] secret, int digits = 6)
-        {
-            long timestep = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
-
-            byte[] counter = BitConverter.GetBytes(timestep);
-
-            if (BitConverter.IsLittleEndian)
-                Array.Reverse(counter);
-
-            using var hmac = new HMACSHA1(secret);
-
-            byte[] hash = hmac.ComputeHash(counter);
-
-            int offset = hash[^1] & 0x0F;
-
-            int binary =
-                ((hash[offset] & 0x7F) << 24) |
-                ((hash[offset + 1] & 0xFF) << 16) |
-                ((hash[offset + 2] & 0xFF) << 8) |
-                (hash[offset + 3] & 0xFF);
-
-            int otp = binary % (int)Math.Pow(10, digits);
-
-            return otp.ToString(new string('0', digits));
+            catch
+            {
+                plaintext.Dispose();
+                throw;
+            }
         }
     }
 
@@ -255,7 +161,7 @@ public sealed class BitwardenVault : IDisposable
 
     public void Dispose()
     {
-        if (this.userKey is not null) CryptographicOperations.ZeroMemory(this.userKey);
+        this.userKey?.Dispose();
         this.dataJson?.Dispose();
     }
 }

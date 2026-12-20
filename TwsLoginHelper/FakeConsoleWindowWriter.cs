@@ -2,7 +2,7 @@
 using System.IO;
 using System.Text;
 
-public sealed class FakeConsoleWriter : TextWriter
+internal sealed class FakeConsoleWriter : TextWriter
 {
     private readonly FakeConsoleWindow window;
     private readonly TextWriter original;

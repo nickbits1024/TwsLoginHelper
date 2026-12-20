@@ -1,13 +1,15 @@
 ﻿using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using TwsLoginHelperHost;
 
-public sealed class FakeConsoleWindow
+internal sealed class FakeConsoleWindow
 {
     private Thread uiThread;
     private IntPtr hwnd;
     private IntPtr edit;
     private IntPtr trayMenu;
+    private IntPtr unlockMenu;
     private uint taskbarRestartMsg;
     private AutoResetEvent readyEvent = new(initialState: false);
 
@@ -23,6 +25,16 @@ public sealed class FakeConsoleWindow
     private const int ID_SHOW = 1001;
     private const int ID_HIDE = 1002;
     private const int ID_EXIT = 1003;
+    private const int ID_LOCK = 1004;
+    private const int ID_PREMARKET_ONLY = 1005;
+    private const int ID_ONCE_A_DAY = 1006;
+    private const int ID_UNLOCK_DAYS = 1100; // plus the number of days
+
+    private const uint MF_STRING = 0x0000;
+    private const uint MF_GRAYED = 0x0001;
+    private const uint MF_CHECKED = 0x0008;
+    private const uint MF_POPUP = 0x0010;
+    private const uint MF_SEPARATOR = 0x0800;
 
     private const int TIMER_SCROLL = 1;
 
@@ -45,14 +57,20 @@ public sealed class FakeConsoleWindow
         this.readyEvent.WaitOne();
     }
 
+    public IntPtr Handle => this.hwnd;
+
+    /// <summary>
+    /// The session that the Lock and Unlock menu items control. They are unavailable until this is set.
+    /// </summary>
+    public VaultSession Session { get; set; }
+
     public void Write(string text)
     {
         if (this.hwnd == IntPtr.Zero)
             return;
 
         IntPtr str = Marshal.StringToHGlobalUni(text);
-        SendMessage(this.hwnd, WM_APPENDTEXT, IntPtr.Zero, str);
-        Marshal.FreeHGlobal(str);
+        SendMessage(this.hwnd, WM_APPENDTEXT, IntPtr.Zero, str); // the window procedure frees str
     }
 
     public void WriteLine(string text)
@@ -152,6 +170,17 @@ public sealed class FakeConsoleWindow
             {
                 PostQuitMessage(0);
                 Environment.Exit(0);
+            }
+            else if (this.Session is { } session)
+            {
+                if (cmd == ID_LOCK)
+                    session.Lock();
+                else if (cmd == ID_PREMARKET_ONLY)
+                    RunInBackground(session.TogglePremarketOnly);
+                else if (cmd == ID_ONCE_A_DAY)
+                    RunInBackground(session.ToggleOnceADay);
+                else if (cmd > ID_UNLOCK_DAYS && cmd <= ID_UNLOCK_DAYS + VaultSession.MaxDays)
+                    RunInBackground(() => session.UnlockFor(cmd - ID_UNLOCK_DAYS));
             }
         }
         else if (msg == 0x0005) // WM_SIZE
@@ -285,9 +314,51 @@ public sealed class FakeConsoleWindow
     private void CreateTrayMenu()
     {
         this.trayMenu = CreatePopupMenu();
-        AppendMenu(this.trayMenu, 0x0000, ID_SHOW, "Show");
-        AppendMenu(this.trayMenu, 0x0000, ID_HIDE, "Hide");
-        AppendMenu(this.trayMenu, 0x0000, ID_EXIT, "Exit");
+        AppendMenu(this.trayMenu, MF_STRING, ID_SHOW, "Show");
+        AppendMenu(this.trayMenu, MF_STRING, ID_HIDE, "Hide");
+        AppendMenu(this.trayMenu, MF_SEPARATOR, 0, null);
+        AppendMenu(this.trayMenu, MF_STRING, ID_LOCK, "Lock");
+
+        this.unlockMenu = CreatePopupMenu();
+        AppendMenu(this.unlockMenu, MF_STRING, ID_PREMARKET_ONLY, "Premarket only");
+        AppendMenu(this.unlockMenu, MF_STRING, ID_ONCE_A_DAY, "Once a day");
+        AppendMenu(this.unlockMenu, MF_SEPARATOR, 0, null);
+        for (int days = 1; days <= VaultSession.MaxDays; days++)
+            AppendMenu(this.unlockMenu, MF_STRING, ID_UNLOCK_DAYS + days, days switch { 1 => "Today", 2 => "Tomorrow", _ => $"For {days} days" });
+        AppendMenu(this.trayMenu, MF_POPUP, this.unlockMenu, "Unlock");
+
+        AppendMenu(this.trayMenu, MF_SEPARATOR, 0, null);
+        AppendMenu(this.trayMenu, MF_STRING, ID_EXIT, "Exit");
+    }
+
+    private void UpdateTrayMenu()
+    {
+        UnlockOptions options = this.Session?.Options ?? new UnlockOptions(PremarketOnly: false, OnceADay: false);
+        int daysRemaining = this.Session?.DaysRemaining ?? 0;
+
+        EnableMenuItem(this.trayMenu, ID_LOCK, daysRemaining > 0 ? MF_STRING : MF_GRAYED);
+        CheckMenuItem(this.unlockMenu, ID_PREMARKET_ONLY, options.PremarketOnly ? MF_CHECKED : MF_STRING);
+        CheckMenuItem(this.unlockMenu, ID_ONCE_A_DAY, options.OnceADay ? MF_CHECKED : MF_STRING);
+        for (int days = 1; days <= VaultSession.MaxDays; days++)
+            CheckMenuItem(this.unlockMenu, (uint)(ID_UNLOCK_DAYS + days), days == daysRemaining ? MF_CHECKED : MF_STRING);
+    }
+
+    /// <summary>
+    /// Runs a menu action that waits for a prompt, so that the window stays responsive.
+    /// </summary>
+    private static void RunInBackground(Action action)
+    {
+        Task.Run(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error: {ex}");
+            }
+        });
     }
 
     private void ShowTrayMenu()
@@ -295,6 +366,7 @@ public sealed class FakeConsoleWindow
         POINT pt;
         GetCursorPos(out pt);
 
+        UpdateTrayMenu();
         SetForegroundWindow(this.hwnd);
 
         TrackPopupMenu(
@@ -382,7 +454,13 @@ public sealed class FakeConsoleWindow
     private static extern IntPtr CreatePopupMenu();
 
     [DllImport("user32.dll")]
-    private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, int uIDNewItem, string lpNewItem);
+    private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, IntPtr uIDNewItem, string lpNewItem);
+
+    [DllImport("user32.dll")]
+    private static extern int EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
+
+    [DllImport("user32.dll")]
+    private static extern uint CheckMenuItem(IntPtr hMenu, uint uIDCheckItem, uint uCheck);
 
     [DllImport("user32.dll")]
     private static extern bool TrackPopupMenu(IntPtr hMenu, uint uFlags, int x, int y, int nReserved, IntPtr hWnd, IntPtr prcRect);

@@ -1,45 +1,22 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
-
 namespace TwsLoginHelperHost;
 
-internal class LoginProvider : ILoginProvider
+internal sealed class LoginProvider(Guid itemId)
 {
-    private string itemId;
-
-    public LoginProvider(Guid itemId)
+    /// <summary>
+    /// Reads the login from Bitwarden, which shows its own biometric prompt. The vault key is wiped
+    /// before this returns.
+    /// </summary>
+    public ProtectedLogin ReadLogin()
     {
-        this.itemId = itemId.ToString();
-    }
+        using var vault = new BitwardenVault();
+        vault.Unlock();
 
-    public string VaultItemId => this.itemId;
+        var item = vault.GetItem(itemId.ToString());
 
-    public LoginDetails GetLogin()
-    {
-        using BitwardenVault bitwardenVault = new BitwardenVault();
-        try
-        {
-            bitwardenVault.Unlock();
+        using var username = vault.GetLoginProperty(item, "username");
+        using var password = vault.GetLoginProperty(item, "password");
+        using var totpSecret = vault.GetLoginProperty(item, "totp");
 
-            var login = bitwardenVault.GetItem(this.itemId);
-
-            var username = bitwardenVault.GetLoginProperty(login, "username");
-            var password = bitwardenVault.GetLoginProperty(login, "password");
-            var totpSecret = bitwardenVault.GetLoginProperty(login, "totp");
-
-            return new LoginDetails { Username = username, Password = password, TotpSecret = totpSecret };
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Bitwarden error: {ex}");
-            Thread.Sleep(5000);
-            return null;
-        }
-    }
-
-    public string GetTotp(String totpSecret)
-    {
-        return BitwardenVault.GenerateTotp(totpSecret);
+        return new ProtectedLogin(new ProtectedSecret(username), new ProtectedSecret(password), new ProtectedSecret(totpSecret));
     }
 }

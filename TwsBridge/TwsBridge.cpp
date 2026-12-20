@@ -1,56 +1,70 @@
 // TwsLoginHelper.cpp : This file contains the 'main' function. Program execution begins and ends there.
 //
 
+#pragma warning(disable: 4793) // SecureZeroMemory can only be compiled as native code
+
 #include <iostream>
 #include <list>
-#include <vcclr.h>
 #include "AccessBridgeCalls.h"
+#include "CodeSignature.h"
 
 using namespace std;
 using namespace System;
-using namespace System::IO;
-using namespace System::Diagnostics;
-using namespace System::Reflection;
 
 extern "C" AccessBridgeFPs theAccessBridge;
 
-public ref class LoginDetails
+/// <summary>
+/// Plaintext credentials, as pinned null-terminated arrays so the GC can't leave copies behind.
+/// Dispose as soon as they have been used; that overwrites them.
+/// </summary>
+public ref class LoginDetails sealed
 {
 private:
-    String^ username;
-    String^ password;
-    String^ totpSecret;
+    initonly cli::array<wchar_t>^ username;
+    initonly cli::array<wchar_t>^ password;
 
 public:
-    property String^ Username
+    LoginDetails(cli::array<wchar_t>^ username, cli::array<wchar_t>^ password)
+        : username(username), password(password)
     {
-        String^ get() { return this->username; }
-        void set(String ^ value) { this->username = value; }
     }
 
-    property String^ Password
+    ~LoginDetails()
     {
-        String^ get() { return this->password; }
-        void set(String ^ value) { this->password = value; }
+        Wipe(this->username);
+        Wipe(this->password);
     }
 
-    property String^ TotpSecret
+    property cli::array<wchar_t>^ Username
     {
-        String^ get() { return this->totpSecret; }
-        void set(String ^ value) { this->totpSecret = value; }
+        cli::array<wchar_t>^ get() { return this->username; }
     }
 
+    property cli::array<wchar_t>^ Password
+    {
+        cli::array<wchar_t>^ get() { return this->password; }
+    }
+
+    static void Wipe(cli::array<wchar_t>^ value)
+    {
+        if (value == nullptr || value->Length == 0) return;
+
+        pin_ptr<wchar_t> ptr = &value[0];
+        SecureZeroMemory(ptr, value->Length * sizeof(wchar_t));
+    }
 };
 
 
 public interface class ILoginProvider
 {
-    property String^ VaultItemId
-    {
-        String ^ get();
-    }
+    /// <summary>Returns null if the login is unavailable. The caller disposes the result.</summary>
     LoginDetails^ GetLogin();
-    String^ GetTotp(String^ totpSecret);
+
+    /// <summary>
+    /// Returns the current code as a pinned null-terminated array, or null if it is unavailable.
+    /// The caller wipes the result.
+    /// </summary>
+    cli::array<wchar_t>^ GetTotpCode();
 };
 
 struct BridgeNode
@@ -64,6 +78,21 @@ struct FINDTWSWINDOWPARAMS {
     LPCWSTR windowTitle;
     HWND wnd;
 };
+
+bool IsTrustedTwsWindow(HWND wnd)
+{
+    static HWND lastRejected = NULL;
+
+    wstring exePath;
+    if (IsInteractiveBrokersWindow(wnd, exePath)) return true;
+
+    if (wnd != lastRejected)
+    {
+        lastRejected = wnd;
+        Console::WriteLine("Ignoring login window {0:X}: not signed by Interactive Brokers: {1}", (IntPtr)wnd, gcnew String(exePath.c_str()));
+    }
+    return false;
+}
 
 HWND FindTwsWindow(LPCWSTR windowTitle)
 {
@@ -83,7 +112,7 @@ HWND FindTwsWindow(LPCWSTR windowTitle)
             {
                 TCHAR foundWindowTitle[256];
                 GetWindowText(hwnd, foundWindowTitle, sizeof(foundWindowTitle) / sizeof(TCHAR));
-                if (wcscmp(foundWindowTitle, args->windowTitle) == 0)
+                if (wcscmp(foundWindowTitle, args->windowTitle) == 0 && IsTrustedTwsWindow(hwnd))
                 {
                     args->wnd = hwnd;
                     return FALSE; // Stop enumeration
@@ -162,7 +191,7 @@ void WaitUntilTotpHasAtLeast(int nSeconds)
     }
 }
 
-static bool SubmitLogin(const list<BridgeNode>& nodes, ILoginProvider^ loginProvider, LoginDetails^% loginDetails)
+static bool SubmitLogin(const list<BridgeNode>& nodes, ILoginProvider^ loginProvider)
 {
     BridgeNode loginTextNode;
     BridgeNode passwordTextNode;
@@ -180,29 +209,29 @@ static bool SubmitLogin(const list<BridgeNode>& nodes, ILoginProvider^ loginProv
     Console::WriteLine(String::Format("Found Password Textbox: {0:X} name: {1}", passwordTextNode.ctx, gcnew String(passwordTextNode.info.name)));
     Console::WriteLine(String::Format("Found Login Button: {0:X} name: {1}", loginButtonNode.ctx, gcnew String(loginButtonNode.info.name)));
 
-    if (loginDetails == nullptr)
-    {
-        loginDetails = loginProvider->GetLogin();
-    }
+    LoginDetails^ loginDetails = loginProvider->GetLogin();
     if (loginDetails == nullptr) return false;
 
-    pin_ptr<const wchar_t> usernamePtr = PtrToStringChars(loginDetails->Username);
-    pin_ptr<const wchar_t> passwordPtr = PtrToStringChars(loginDetails->Password);
-    String^ stars = gcnew String(L'*', loginDetails->Password->Length);
-    pin_ptr<const wchar_t> starsPtr = PtrToStringChars(stars);
+    try
+    {
+        pin_ptr<const wchar_t> usernamePtr = &loginDetails->Username[0];
+        pin_ptr<const wchar_t> passwordPtr = &loginDetails->Password[0];
 
-    Console::WriteLine(String::Format("Retrieved username: {0}", gcnew String(static_cast<const wchar_t*>(usernamePtr))));
-    Console::WriteLine(String::Format("Retrieved password: {0}", gcnew String(static_cast<const wchar_t*>(starsPtr))));
+        setTextContents(loginTextNode.vmId, loginTextNode.ctx, usernamePtr);
+        setTextContents(passwordTextNode.vmId, passwordTextNode.ctx, passwordPtr);
+    }
+    finally
+    {
+        delete loginDetails;
+    }
 
-    setTextContents(loginTextNode.vmId, loginTextNode.ctx, usernamePtr);
-    setTextContents(passwordTextNode.vmId, passwordTextNode.ctx, passwordPtr);
-
+    Console::WriteLine("Submitting login");
     ClickButton(loginButtonNode);
 
     return true;
 }
 
-static bool SubmitAppCode(const list<BridgeNode>& nodes, ILoginProvider^ loginProvider, LoginDetails^& loginDetails)
+static bool SubmitAppCode(const list<BridgeNode>& nodes, ILoginProvider^ loginProvider)
 {
     BridgeNode appCodeLabelNode;
     BridgeNode appCodeTextNode;
@@ -224,18 +253,21 @@ static bool SubmitAppCode(const list<BridgeNode>& nodes, ILoginProvider^ loginPr
 
     WaitUntilTotpHasAtLeast(1);
 
-    if (loginDetails == nullptr)
+    cli::array<wchar_t>^ appCode = loginProvider->GetTotpCode();
+    if (appCode == nullptr) return false;
+
+    try
     {
-        loginDetails = loginProvider->GetLogin();
+        pin_ptr<const wchar_t> appCodePtr = &appCode[0];
+        setTextContents(appCodeTextNode.vmId, appCodeTextNode.ctx, appCodePtr);
     }
-    if (loginDetails == nullptr) return false;
+    finally
+    {
+        LoginDetails::Wipe(appCode);
+    }
 
-    pin_ptr<const wchar_t> appCodePtr = PtrToStringChars(loginProvider->GetTotp(loginDetails->TotpSecret));
-    Console::WriteLine(String::Format("App Code: {0}", gcnew String(static_cast<const wchar_t*>(appCodePtr))));
-
-    setTextContents(appCodeTextNode.vmId, appCodeTextNode.ctx, appCodePtr);
+    Console::WriteLine("Submitting app code");
     ClickButton(okButtonNode);
-    loginDetails = nullptr;
 
     return true;
 }
@@ -258,7 +290,7 @@ void WalkNodes(long vmId, AccessibleContext ctx, list<BridgeNode>& nodes)
 }
 
 template <typename TCallback>
-bool DoLogin(HWND wnd, LPCSTR windowName, TCallback func, ILoginProvider^ loginProvider, LoginDetails^& lastLoginDetails)
+bool DoLogin(HWND wnd, LPCSTR windowName, TCallback func, ILoginProvider^ loginProvider)
 {
     ULONGLONG start = GetTickCount64();
 
@@ -289,7 +321,7 @@ bool DoLogin(HWND wnd, LPCSTR windowName, TCallback func, ILoginProvider^ loginP
 
     Console::WriteLine(String::Format("Total nodes found: {0}", nodes.size()));
 
-    func(nodes, loginProvider, lastLoginDetails);
+    func(nodes, loginProvider);
 
     for (const BridgeNode& node : nodes)
     {
@@ -299,7 +331,7 @@ bool DoLogin(HWND wnd, LPCSTR windowName, TCallback func, ILoginProvider^ loginP
     return true;
 }
 
-static bool DoLogin(ILoginProvider^ loginProvider, LoginDetails^& lastLoginDetails)
+static bool DoLogin(ILoginProvider^ loginProvider)
 {
     Console::WriteLine("Waiting for TWS Window...");
 
@@ -315,12 +347,12 @@ static bool DoLogin(ILoginProvider^ loginProvider, LoginDetails^& lastLoginDetai
 
     if (twsLoginWindow != NULL)
     {
-        DoLogin(twsLoginWindow, "TWS Login", SubmitLogin, loginProvider, lastLoginDetails);
+        DoLogin(twsLoginWindow, "TWS Login", SubmitLogin, loginProvider);
         return false;
     }
     if (twsAppCodeWindow != NULL)
     {
-        return DoLogin(twsAppCodeWindow, "App Code", SubmitAppCode, loginProvider, lastLoginDetails);
+        return DoLogin(twsAppCodeWindow, "App Code", SubmitAppCode, loginProvider);
     }
 
     return false;
@@ -331,16 +363,6 @@ public ref class TwsLoginHelper
 private:
     ILoginProvider^ loginProvider;
 
-    static void OnChildOutput(Object^ sender, DataReceivedEventArgs^ e)
-    {
-        if (e->Data != nullptr) Console::WriteLine(e->Data);
-    }
-
-    static void OnChildError(Object^ sender, DataReceivedEventArgs^ e)
-    {
-        if (e->Data != nullptr) Console::Error->WriteLine(e->Data);
-    }
-
 public:
     TwsLoginHelper(ILoginProvider^ loginProvider)
     {
@@ -349,8 +371,6 @@ public:
 
     void Login()
     {
-        LoginDetails^ lastLoginDetails;
-
         if (!initializeAccessBridge()) {
             Console::Error->WriteLine("Failed to initialize Access Bridge");
             return;
@@ -358,7 +378,7 @@ public:
 
         try
         {
-            while (!DoLogin(loginProvider, lastLoginDetails))
+            while (!DoLogin(loginProvider))
             {
                 Sleep(1000);
                 DoEvents();
@@ -372,57 +392,11 @@ public:
         Console::WriteLine("Login cycle complete");
     }
 
-    void Run()
+    static void WaitForLoginWindow()
     {
-        while (1)
+        while (FindTwsWindow(L"Login") == NULL)
         {
-            Console::WriteLine("Waiting for TWS Login window...");
-            while (FindTwsWindow(L"Login") == NULL)
-            {
-                Sleep(1000);
-            }
-
-            if (IsDebuggerPresent())
-            {
-                Login();
-            }
-            else
-            {
-
-                String^ hostPath = Path::ChangeExtension(Assembly::GetEntryAssembly()->Location, ".exe");
-
-                // The login child is a GUI-subsystem process with no window of its own, so capture its
-                // stdout/stderr and forward each line to our console window.
-                ProcessStartInfo^ startInfo = gcnew ProcessStartInfo(hostPath, "--login --vault-id " + this->loginProvider->VaultItemId);
-                startInfo->UseShellExecute = false;
-                startInfo->CreateNoWindow = true;
-                startInfo->RedirectStandardOutput = true;
-                startInfo->RedirectStandardError = true;
-                startInfo->StandardOutputEncoding = Text::Encoding::UTF8;
-                startInfo->StandardErrorEncoding = Text::Encoding::UTF8;
-
-                Process^ proc = gcnew Process();
-                proc->StartInfo = startInfo;
-                proc->OutputDataReceived += gcnew DataReceivedEventHandler(&TwsLoginHelper::OnChildOutput);
-                proc->ErrorDataReceived += gcnew DataReceivedEventHandler(&TwsLoginHelper::OnChildError);
-
-                proc->Start();
-                proc->BeginOutputReadLine();
-                proc->BeginErrorReadLine();
-
-                // The parameterless overload also waits for the redirected streams to drain.
-                proc->WaitForExit();
-
-                Console::WriteLine("Login process exited with code {0}", proc->ExitCode);
-                delete proc;
-            }
-
-            Console::WriteLine("Waiting for TWS to exit...");
-
-            while (Process::GetProcessesByName("tws")->Length > 0)
-            {
-                Sleep(5000);
-            }
+            Sleep(1000);
         }
     }
 };

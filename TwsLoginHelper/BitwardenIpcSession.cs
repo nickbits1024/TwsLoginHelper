@@ -1,9 +1,13 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TwsLoginHelperHost;
 
 /// <summary>
 /// Client for the Bitwarden desktop app's SDK IPC, which is what the official CLI uses for
@@ -84,9 +88,9 @@ internal sealed class BitwardenIpcSession : IDisposable
     /// <summary>
     /// Prompts for biometrics and returns the user key, or null if the prompt was canceled or failed.
     /// </summary>
-    public byte[] BiometricUnlock(string userId)
+    public SecretBytes BiometricUnlock(string userId)
     {
-        var status = Request("GetBiometricsStatus", userId, ResponseTimeout).GetValue<string>();
+        var status = Request("GetBiometricsStatus", userId, ResponseTimeout, result => result.GetString());
         Console.WriteLine($"Bitwarden: biometrics status is {status}");
 
         if (status != "Available")
@@ -99,12 +103,32 @@ internal sealed class BitwardenIpcSession : IDisposable
             });
         }
 
-        var userKey = Request("UnlockBiometrics", userId, InteractionTimeout)["user_key"]?.GetValue<string>();
-
-        return userKey == null ? null : Convert.FromBase64String(userKey);
+        return Request("UnlockBiometrics", userId, InteractionTimeout, result =>
+            result.TryGetProperty("user_key", out var userKey) && userKey.ValueKind == JsonValueKind.String
+                ? DecodeBase64(userKey)
+                : null);
     }
 
-    private JsonNode Request(string requestType, string userId, TimeSpan responseTimeout)
+    /// <summary>Decodes straight from the JSON buffer, so the key is never in a string.</summary>
+    private static SecretBytes DecodeBase64(JsonElement element)
+    {
+        var base64 = JsonMarshal.GetRawUtf8Value(element)[1..^1]; // without the quotes
+        var bytes = new SecretBytes(Base64.GetMaxDecodedFromUtf8Length(base64.Length));
+
+        if (Base64.DecodeFromUtf8(base64, bytes.Span, out _, out var written) != OperationStatus.Done)
+        {
+            bytes.Dispose();
+            throw new BitwardenException("Malformed key in the Bitwarden IPC response.");
+        }
+
+        bytes.Truncate(written);
+        return bytes;
+    }
+
+    /// <param name="read">
+    /// Reads the result. The element is only valid during the call, because the response is wiped afterwards.
+    /// </param>
+    private T Request<T>(string requestType, string userId, TimeSpan responseTimeout, Func<JsonElement, T> read)
     {
         if (this.noise == null)
             throw new InvalidOperationException("Handshake not completed. Call Handshake() before sending requests.");
@@ -140,12 +164,14 @@ internal sealed class BitwardenIpcSession : IDisposable
                     value is not Dictionary<string, object> transport)
                     continue;
 
-                var plaintext = this.noise.Decrypt(Cbor.ToBytes(transport["payload"]), (ulong)transport["nonce"]);
-                var result = JsonNode.Parse(plaintext)["result"].AsObject();
-                CryptographicOperations.ZeroMemory(plaintext);
+                using var plaintext = this.noise.Decrypt(Cbor.ToBytes(transport["payload"]), (ulong)transport["nonce"]);
+                using var document = JsonDocument.Parse(plaintext.Memory); // doesn't copy the buffer
+                var result = document.RootElement.GetProperty("result");
 
-                return result["Ok"]
-                    ?? throw new BitwardenException($"{requestType} failed: {result["Err"]?.ToJsonString()}");
+                if (result.TryGetProperty("Ok", out var ok) && ok.ValueKind != JsonValueKind.Null) return read(ok);
+
+                throw new BitwardenException(
+                    $"{requestType} failed: {(result.TryGetProperty("Err", out var error) ? error.GetRawText() : null)}");
             }
         }
         catch (OperationCanceledException ex)
@@ -244,6 +270,7 @@ internal sealed class BitwardenIpcSession : IDisposable
         public const string CipherSuite = "Noise_NN_P256_AESGCM_SHA256";
 
         private const int PublicKeyLength = 65; // 0x04 || X || Y
+        private const int KeyLength = 32;
         private const int TagLength = 16;
 
         private readonly ECDiffieHellman ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
@@ -288,25 +315,32 @@ internal sealed class BitwardenIpcSession : IDisposable
                 Q = new ECPoint { X = remotePublicKey[1..33], Y = remotePublicKey[33..] }
             });
             var sharedSecret = this.ephemeral.DeriveRawSecretAgreement(remote.PublicKey);
-
-            // MixKey, then verify the encrypted empty payload.
-            var (mixedChainingKey, handshakeKey) = Hkdf(this.chainingKey, sharedSecret);
-            using (var cipher = new AesGcm(handshakeKey, TagLength))
+            Span<byte> mixedKeys = stackalloc byte[2 * KeyLength];
+            Span<byte> transportKeys = stackalloc byte[2 * KeyLength];
+            try
             {
-                cipher.Decrypt(NoiseSession.Nonce(0), Array.Empty<byte>(), tag, Array.Empty<byte>(), this.hash);
-            }
+                // MixKey, then verify the encrypted empty payload.
+                Hkdf(this.chainingKey, sharedSecret, mixedKeys);
+                using (var cipher = new AesGcm(mixedKeys[KeyLength..], TagLength))
+                {
+                    cipher.Decrypt(NoiseSession.Nonce(0), Array.Empty<byte>(), tag, Array.Empty<byte>(), this.hash);
+                }
 
-            var (sendKey, receiveKey) = Hkdf(mixedChainingKey, []);
-            return new NoiseSession(sendKey, receiveKey);
+                Hkdf(mixedKeys[..KeyLength], [], transportKeys);
+                return new NoiseSession(transportKeys[..KeyLength], transportKeys[KeyLength..]);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+                CryptographicOperations.ZeroMemory(mixedKeys);
+                CryptographicOperations.ZeroMemory(transportKeys);
+            }
         }
 
         private void MixHash(byte[] data) => this.hash = SHA256.HashData([.. this.hash, .. data]);
 
-        private static (byte[], byte[]) Hkdf(byte[] chainingKey, byte[] input)
-        {
-            var output = HKDF.DeriveKey(HashAlgorithmName.SHA256, input, 64, salt: chainingKey);
-            return (output[..32], output[32..]);
-        }
+        private static void Hkdf(ReadOnlySpan<byte> chainingKey, ReadOnlySpan<byte> input, Span<byte> output) =>
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, input, output, salt: chainingKey, info: []);
 
         public void Dispose() => this.ephemeral.Dispose();
     }
@@ -314,7 +348,7 @@ internal sealed class BitwardenIpcSession : IDisposable
     /// <summary>
     /// Transport encryption. Unlike standard Noise, nonces are explicit and start at 1.
     /// </summary>
-    private sealed class NoiseSession(byte[] sendKey, byte[] receiveKey) : IDisposable
+    private sealed class NoiseSession(ReadOnlySpan<byte> sendKey, ReadOnlySpan<byte> receiveKey) : IDisposable
     {
         private const int TagLength = 16;
 
@@ -331,7 +365,7 @@ internal sealed class BitwardenIpcSession : IDisposable
             return (output, nonce);
         }
 
-        public byte[] Decrypt(byte[] message, ulong nonce)
+        public SecretBytes Decrypt(byte[] message, ulong nonce)
         {
             if (nonce <= this.receiveNonce)
                 throw new BitwardenException("Replayed Bitwarden IPC message.");
@@ -339,8 +373,8 @@ internal sealed class BitwardenIpcSession : IDisposable
                 throw new BitwardenException("Malformed Bitwarden IPC message.");
 
             var length = message.Length - TagLength;
-            var plaintext = new byte[length];
-            this.receiveCipher.Decrypt(Nonce(nonce), message.AsSpan(0, length), message.AsSpan(length), plaintext);
+            var plaintext = new SecretBytes(length);
+            this.receiveCipher.Decrypt(Nonce(nonce), message.AsSpan(0, length), message.AsSpan(length), plaintext.Span);
             this.receiveNonce = nonce;
             return plaintext;
         }
