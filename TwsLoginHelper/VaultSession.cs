@@ -100,6 +100,10 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
         _ => (days > 7 ? "Next " : "") + today.AddDays(days - 1).ToString("dddd")
     };
 
+    /// <summary>The unlock lengths to offer, in days counting today. Leaves out those that end on a weekend.</summary>
+    public static IEnumerable<int> GetDayChoices(DateOnly today) => Enumerable.Range(1, MaxDays)
+        .Where(days => today.AddDays(days - 1).DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday));
+
     public void Lock()
     {
         lock (this.gate) Clear("Locked");
