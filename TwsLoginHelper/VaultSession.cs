@@ -84,6 +84,22 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
         }
     }
 
+    public DateOnly CurrentDate
+    {
+        get { lock (this.gate) return Today(); }
+    }
+
+    /// <summary>
+    /// Names the last day of an unlock for a number of days, counting today. A weekday that comes up twice
+    /// within <see cref="MaxDays"/> is "Next" the second time.
+    /// </summary>
+    public static string GetLastDayName(DateOnly today, int days) => days switch
+    {
+        1 => "Today",
+        2 => "Tomorrow",
+        _ => (days > 7 ? "Next " : "") + today.AddDays(days - 1).ToString("dddd")
+    };
+
     public void Lock()
     {
         lock (this.gate) Clear("Locked");
@@ -98,8 +114,9 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(days, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(days, MaxDays);
 
-        var length = days switch { 1 => "through today", 2 => "through tomorrow", _ => $"for {days} days" };
-        Prompt(() => Unlock(length, () => Today().AddDays(days)));
+        // Set before prompting, so that the prompt names the right day even if it is answered after midnight.
+        var lastDay = CurrentDate.AddDays(days - 1);
+        Prompt(() => Unlock(lastDay));
     }
 
     /// <summary>
@@ -157,7 +174,7 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
                         return;
                     }
                 }
-                Unlock($"through {FormatDate(friday)}", () => friday.AddDays(1));
+                Unlock(friday);
             }
             finally
             {
@@ -173,12 +190,11 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
     private static string FormatDate(DateOnly date) => date.ToString("dddd, MMMM d");
 
     /// <summary>Call with promptGate held.</summary>
-    /// <param name="getExpiresOn">Returns the first day that it is locked again. Called with gate held.</param>
-    private void Unlock(string length, Func<DateOnly> getExpiresOn)
+    private void Unlock(DateOnly lastDay)
     {
         if (DaysRemaining > 0)
         {
-            if (!this.verifyUser($"Keep the TWS login unlocked {length}")) return;
+            if (!this.verifyUser($"Keep the TWS login unlocked through {FormatDate(lastDay)}")) return;
 
             lock (this.gate)
             {
@@ -188,7 +204,7 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
                     Console.WriteLine("The TWS login was locked while waiting for Windows Hello");
                     return;
                 }
-                StartUnlock(getExpiresOn);
+                StartUnlock(lastDay);
             }
         }
         else
@@ -197,11 +213,11 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
             lock (this.gate)
             {
                 this.unlocked = login;
-                StartUnlock(getExpiresOn);
+                StartUnlock(lastDay);
             }
         }
 
-        Console.WriteLine($"TWS login unlocked {length}");
+        Console.WriteLine($"TWS login unlocked through {FormatDate(lastDay)}");
     }
 
     public void TogglePremarketOnly() => ChangeOptions("Premarket only", o => o.PremarketOnly, (o, on) => o with { PremarketOnly = on });
@@ -335,11 +351,11 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
 
     // ---------------- STATE, call with gate held ----------------
 
-    private void StartUnlock(Func<DateOnly> getExpiresOn)
+    private void StartUnlock(DateOnly lastDay)
     {
         this.unlockTime = this.time.GetUtcNow();
         this.unlockTimestamp = this.time.GetTimestamp();
-        this.expiresOn = getExpiresOn();
+        this.expiresOn = lastDay.AddDays(1);
     }
 
     private void SetCurrent(ProtectedLogin login)

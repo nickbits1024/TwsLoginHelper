@@ -324,7 +324,7 @@ internal sealed class FakeConsoleWindow
         AppendMenu(this.unlockMenu, MF_STRING, ID_ONCE_A_DAY, "Once a day");
         AppendMenu(this.unlockMenu, MF_SEPARATOR, 0, null);
         for (int days = 1; days <= VaultSession.MaxDays; days++)
-            AppendMenu(this.unlockMenu, MF_STRING, ID_UNLOCK_DAYS + days, days switch { 1 => "Today", 2 => "Tomorrow", _ => $"For {days} days" });
+            AppendMenu(this.unlockMenu, MF_STRING, ID_UNLOCK_DAYS + days, ""); // UpdateTrayMenu names the day
         AppendMenu(this.trayMenu, MF_POPUP, this.unlockMenu, "Unlock");
 
         AppendMenu(this.trayMenu, MF_SEPARATOR, 0, null);
@@ -335,12 +335,16 @@ internal sealed class FakeConsoleWindow
     {
         UnlockOptions options = this.Session?.Options ?? new UnlockOptions(PremarketOnly: false, OnceADay: false);
         int daysRemaining = this.Session?.DaysRemaining ?? 0;
+        DateOnly today = this.Session?.CurrentDate ?? DateOnly.FromDateTime(DateTime.Now);
 
         EnableMenuItem(this.trayMenu, ID_LOCK, daysRemaining > 0 ? MF_STRING : MF_GRAYED);
         CheckMenuItem(this.unlockMenu, ID_PREMARKET_ONLY, options.PremarketOnly ? MF_CHECKED : MF_STRING);
         CheckMenuItem(this.unlockMenu, ID_ONCE_A_DAY, options.OnceADay ? MF_CHECKED : MF_STRING);
         for (int days = 1; days <= VaultSession.MaxDays; days++)
-            CheckMenuItem(this.unlockMenu, (uint)(ID_UNLOCK_DAYS + days), days == daysRemaining ? MF_CHECKED : MF_STRING);
+        {
+            ModifyMenu(this.unlockMenu, (uint)(ID_UNLOCK_DAYS + days), days == daysRemaining ? MF_CHECKED : MF_STRING,
+                ID_UNLOCK_DAYS + days, VaultSession.GetLastDayName(today, days));
+        }
     }
 
     /// <summary>
@@ -455,6 +459,9 @@ internal sealed class FakeConsoleWindow
 
     [DllImport("user32.dll")]
     private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, IntPtr uIDNewItem, string lpNewItem);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool ModifyMenu(IntPtr hMenu, uint uPosition, uint uFlags, IntPtr uIDNewItem, string lpNewItem);
 
     [DllImport("user32.dll")]
     private static extern int EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
