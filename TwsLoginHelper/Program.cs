@@ -82,6 +82,7 @@ internal class Program
     private static VaultSession CreateSession(Guid vaultId, IntPtr window) => new(
         new LoginProvider(vaultId).ReadLogin,
         message => WindowsHello.Verify(window, message),
+        question => ConfirmDialog.Ask("TWS Login Helper", question),
         UnlockOptions.Load(),
         options => options.Save(),
         TimeProvider.System);

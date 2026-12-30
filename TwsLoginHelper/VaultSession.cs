@@ -6,9 +6,16 @@ namespace TwsLoginHelperHost;
 /// </summary>
 /// <param name="readVault">Prompts for and reads the login from Bitwarden. Throws if that fails.</param>
 /// <param name="verifyUser">Shows a Windows Hello prompt with the given message.</param>
+/// <param name="confirm">Asks the given yes or no question.</param>
 internal sealed class VaultSession : ILoginProvider, IDisposable
 {
-    public const int MaxDays = 7;
+    /// <summary>
+    /// The longest unlock: Wednesday through Friday of next week, which <see cref="AskToExtend"/> offers.
+    /// </summary>
+    public const int MaxDays = 10;
+
+    // AskToExtend only asks when fewer days than this are left.
+    private const int ExtendBelowDays = 7;
 
     // One TWS login asks for the password and then the app code, so the login is kept this long to
     // cover both with a single authorization.
@@ -22,6 +29,7 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
 
     private readonly Func<ProtectedLogin> readVault;
     private readonly Func<string, bool> verifyUser;
+    private readonly Func<string, bool> confirm;
     private readonly Action<UnlockOptions> saveOptions;
     private readonly TimeProvider time;
     private readonly ITimer expiryTimer;
@@ -38,16 +46,20 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
     private DateOnly? lastUsedOn;
     private ProtectedLogin current; // the login in progress; can be the same object as unlocked
     private long currentTimestamp;
+    private bool autoLoginCompleted; // the unlocked login was used, and got as far as the app code
+    private bool askingToExtend;
 
     public VaultSession(
         Func<ProtectedLogin> readVault,
         Func<string, bool> verifyUser,
+        Func<string, bool> confirm,
         UnlockOptions options,
         Action<UnlockOptions> saveOptions,
         TimeProvider time)
     {
         this.readVault = readVault;
         this.verifyUser = verifyUser;
+        this.confirm = confirm;
         this.options = options;
         this.saveOptions = saveOptions;
         this.time = time;
@@ -86,37 +98,110 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(days, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(days, MaxDays);
 
-        Prompt(() =>
+        var length = days switch { 1 => "through today", 2 => "through tomorrow", _ => $"for {days} days" };
+        Prompt(() => Unlock(length, () => Today().AddDays(days)));
+    }
+
+    /// <summary>
+    /// After a login on Wednesday to Friday that used the unlocked login, offers to keep it unlocked through
+    /// Friday of next week if few days are left. A login that Bitwarden prompted for doesn't count. Asks at
+    /// most once a day, and Windows Hello has to authorize a yes. Waits for the answers, but logins keep
+    /// working while the question is open.
+    /// </summary>
+    public void AskToExtend()
+    {
+        DateOnly friday;
+        string question;
+
+        lock (this.gate)
         {
-            var length = days switch { 1 => "through today", 2 => "through tomorrow", _ => $"for {days} days" };
+            if (!this.autoLoginCompleted) return;
+            this.autoLoginCompleted = false;
 
-            if (DaysRemaining > 0)
+            var today = Today();
+            if (this.askingToExtend ||
+                today.DayOfWeek is not (DayOfWeek.Wednesday or DayOfWeek.Thursday or DayOfWeek.Friday) ||
+                DaysRemaining is 0 or >= ExtendBelowDays ||
+                this.options.AskedToExtendOn == today)
             {
-                if (!this.verifyUser($"Keep the TWS login unlocked {length}")) return;
+                return;
+            }
 
+            friday = today.AddDays(DayOfWeek.Friday - today.DayOfWeek + 7);
+            question = $"Keep the TWS login unlocked through {FormatDate(friday)}?\n\n" +
+                $"It is now unlocked through {FormatDate(this.expiresOn.AddDays(-1))}.";
+
+            this.options = this.options with { AskedToExtendOn = today };
+            this.saveOptions(this.options);
+            this.askingToExtend = true;
+        }
+
+        try
+        {
+            if (!this.confirm(question))
+            {
+                Console.WriteLine("Not extending the TWS login unlock");
+                return;
+            }
+
+            this.promptGate.Wait();
+            try
+            {
                 lock (this.gate)
                 {
+                    // The question can stay open for days, and the tray menu works in the meantime.
                     ClearExpired();
-                    if (this.unlocked == null)
+                    if (this.unlocked == null || this.expiresOn > friday)
                     {
-                        Console.WriteLine("The TWS login was locked while waiting for Windows Hello");
+                        Console.WriteLine("Not extending the TWS login unlock: it was locked or extended in the meantime");
                         return;
                     }
-                    StartUnlock(days);
                 }
+                Unlock($"through {FormatDate(friday)}", () => friday.AddDays(1));
             }
-            else
+            finally
             {
-                var login = this.readVault();
-                lock (this.gate)
-                {
-                    this.unlocked = login;
-                    StartUnlock(days);
-                }
+                this.promptGate.Release();
             }
+        }
+        finally
+        {
+            lock (this.gate) this.askingToExtend = false;
+        }
+    }
 
-            Console.WriteLine($"TWS login unlocked {length}");
-        });
+    private static string FormatDate(DateOnly date) => date.ToString("dddd, MMMM d");
+
+    /// <summary>Call with promptGate held.</summary>
+    /// <param name="getExpiresOn">Returns the first day that it is locked again. Called with gate held.</param>
+    private void Unlock(string length, Func<DateOnly> getExpiresOn)
+    {
+        if (DaysRemaining > 0)
+        {
+            if (!this.verifyUser($"Keep the TWS login unlocked {length}")) return;
+
+            lock (this.gate)
+            {
+                ClearExpired();
+                if (this.unlocked == null)
+                {
+                    Console.WriteLine("The TWS login was locked while waiting for Windows Hello");
+                    return;
+                }
+                StartUnlock(getExpiresOn);
+            }
+        }
+        else
+        {
+            var login = this.readVault();
+            lock (this.gate)
+            {
+                this.unlocked = login;
+                StartUnlock(getExpiresOn);
+            }
+        }
+
+        Console.WriteLine($"TWS login unlocked {length}");
     }
 
     public void TogglePremarketOnly() => ChangeOptions("Premarket only", o => o.PremarketOnly, (o, on) => o with { PremarketOnly = on });
@@ -173,7 +258,12 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
 
     public LoginDetails GetLogin() => UseLogin(login => login.RevealLogin());
 
-    public char[] GetTotpCode() => UseLogin(login => login.GenerateTotpCode());
+    public char[] GetTotpCode() => UseLogin(login =>
+    {
+        var code = login.GenerateTotpCode();
+        this.autoLoginCompleted = login == this.unlocked;
+        return code;
+    });
 
     /// <summary>Forgets the login in progress. The unlocked login is kept.</summary>
     public void EndLogin()
@@ -181,6 +271,7 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
         lock (this.gate) ClearCurrent();
     }
 
+    /// <param name="use">Called with gate held.</param>
     private T UseLogin<T>(Func<ProtectedLogin, T> use) where T : class
     {
         try
@@ -244,11 +335,11 @@ internal sealed class VaultSession : ILoginProvider, IDisposable
 
     // ---------------- STATE, call with gate held ----------------
 
-    private void StartUnlock(int days)
+    private void StartUnlock(Func<DateOnly> getExpiresOn)
     {
         this.unlockTime = this.time.GetUtcNow();
         this.unlockTimestamp = this.time.GetTimestamp();
-        this.expiresOn = Today().AddDays(days);
+        this.expiresOn = getExpiresOn();
     }
 
     private void SetCurrent(ProtectedLogin login)

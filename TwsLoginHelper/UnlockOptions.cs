@@ -4,14 +4,14 @@ using System.Text.Json;
 namespace TwsLoginHelperHost;
 
 /// <summary>
-/// Limits on when the login in memory may be used without another Bitwarden prompt. These are the only
-/// settings saved to disk.
+/// Limits on when the login in memory may be used without another Bitwarden prompt, and the last day that
+/// <see cref="VaultSession.AskToExtend"/> asked its question. These are the only settings saved to disk.
 ///
 /// The file is encrypted and authenticated with DPAPI for the current Windows user. If it is missing,
 /// altered, or from another user or computer, every limit is on, so tampering can't loosen them. DPAPI
 /// can't tell programs of the same user apart, so one that calls it on purpose could still write a valid file.
 /// </summary>
-internal sealed record UnlockOptions(bool PremarketOnly, bool OnceADay)
+internal sealed record UnlockOptions(bool PremarketOnly, bool OnceADay, DateOnly? AskedToExtendOn = null)
 {
     private static readonly UnlockOptions AllLimits = new(PremarketOnly: true, OnceADay: true);
 

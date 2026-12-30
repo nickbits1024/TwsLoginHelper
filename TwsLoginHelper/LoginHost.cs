@@ -28,12 +28,27 @@ internal sealed class LoginHost(VaultSession session, Guid vaultId)
                 session.EndLogin();
             }
 
+            // In the background, so an unanswered question doesn't hold up the next login.
+            Task.Run(AskToExtend);
+
             Console.WriteLine("Waiting for TWS to exit...");
 
             while (Process.GetProcessesByName("tws").Length > 0)
             {
                 Thread.Sleep(5000);
             }
+        }
+    }
+
+    private void AskToExtend()
+    {
+        try
+        {
+            session.AskToExtend();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Could not extend the unlock: {ex}");
         }
     }
 
